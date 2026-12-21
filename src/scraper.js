@@ -143,6 +143,8 @@ export async function scrape(locale, log = console.log) {
   const seen = new Set();
   let changes = 0;
   let dealsComplete = false;
+  let lowestDealSeen = null; // menor descuento alcanzado en la lista de ofertas (va de mayor a menor)
+  let failedLists = 0;
   const drops = []; // juegos que bajaron de precio en esta actualización
 
   try {
@@ -150,13 +152,24 @@ export async function scrape(locale, log = console.log) {
       const ranking = []; // se escribe entero al final para no dejar la lista a medias
       let ct = '';
       for (let page = 0; page < cfg.maxPages; page++) {
-        const { products, encodedCT, hasMore } = await fetchPage(locale, cfg.orderby, ct);
+        let result;
+        try {
+          result = await fetchPage(locale, cfg.orderby, ct);
+        } catch (err) {
+          // La API de Xbox falla siempre en páginas profundas (~1.900 juegos en adelante):
+          // se guarda lo que se alcanzó a leer en vez de perder toda la actualización
+          log(`[${locale}] lista "${listName}": página ${page + 1} falló (${err.message}), se usa lo leído hasta ahí`);
+          if (page === 0) failedLists++;
+          break;
+        }
+        const { products, encodedCT, hasMore } = result;
         let reachedNoDiscount = false;
         transaction(() => {
           for (const p of products) {
             const item = normalize(p);
             if (!item) continue;
             if (cfg.stopWhenNoDiscount && item.rawDiscount === 0) { reachedNoDiscount = true; break; }
+            if (cfg.stopWhenNoDiscount) lowestDealSeen = item.discount;
             const change = savePrice(locale, item, startedAt);
             if (change) {
               changes++;
@@ -173,6 +186,7 @@ export async function scrape(locale, log = console.log) {
         ct = encodedCT;
         await sleep(250);
       }
+      if (!ranking.length) continue; // no pisar el ranking anterior con una lista vacía
       transaction(() => {
         db.prepare('DELETE FROM rankings WHERE locale = ? AND list = ?').run(locale, listName);
         ranking.forEach((id, i) => upsertRanking.run(id, locale, listName, i + 1));
@@ -180,11 +194,13 @@ export async function scrape(locale, log = console.log) {
       log(`[${locale}] lista "${listName}": ${ranking.length} juegos`);
     }
 
-    // Si recorrimos todas las ofertas, las que estaban en oferta y ya no aparecen terminaron:
-    // el precio vuelve al original (msrp).
-    if (dealsComplete) {
+    if (failedLists === Object.keys(LISTS).length) throw new Error('La API de Xbox no respondió en ninguna lista');
+
+    // Las que estaban en oferta y ya no aparecen terminaron: el precio vuelve al original (msrp).
+    // Si la lista de ofertas quedó cortada, solo se sabe de las que tenían más descuento que el último leído.
+    if (dealsComplete || lowestDealSeen !== null) {
       const expired = db.prepare('SELECT * FROM prices WHERE locale = ? AND discount > 0').all(locale)
-        .filter((row) => !seen.has(row.product_id));
+        .filter((row) => !seen.has(row.product_id) && (dealsComplete || row.discount > lowestDealSeen));
       transaction(() => {
         for (const row of expired) {
           db.prepare(`UPDATE prices SET price=msrp, discount=0, sale_end=NULL, previous_price=price, changed_at=?

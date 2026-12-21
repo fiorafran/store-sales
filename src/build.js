@@ -25,8 +25,18 @@ async function sendWebhook(message) {
 
 if (!process.argv.includes('--no-scrape')) {
   for (const locale of SCRAPE_LOCALES) {
-    const { drops } = await scrape(locale);
-    await updateSteam(locale);
+    // Si Xbox no responde se publica igual con los datos anteriores: la próxima ejecución lo vuelve a intentar
+    let drops = [];
+    try {
+      ({ drops } = await scrape(locale));
+    } catch (err) {
+      console.log(`::warning::[${locale}] no se pudieron actualizar los precios de Xbox: ${err.message}`);
+    }
+    try {
+      await updateSteam(locale);
+    } catch (err) {
+      console.log(`::warning::[${locale}] no se pudieron actualizar los precios de Steam: ${err.message}`);
+    }
     if (!WEBHOOK || locale !== DISCORD.locale) continue;
     for (const message of highlightMessages(locale, drops)) {
       try { await sendWebhook(message); } catch (err) { console.error('[webhook]', err.message); }
